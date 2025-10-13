@@ -1,3 +1,4 @@
 expenses.db
 .venv/
 .vscode/
+seed_data.py
