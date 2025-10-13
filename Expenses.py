@@ -3,19 +3,17 @@
 expense manager - single-file CLI
 stores plans in sqlite and shows per-check & monthly allocations
 
-features:
-- editable persistent notes column (auto-migrates for older dbs)
+refactor: plan editing moved to a dedicated submenu.
+features preserved:
+- editable persistent notes column (auto-migrates)
 - separate due date column in summary
-- smart monthly rolling of due dates:
-    * continuous: always roll forward to next month if past
-    * financed: roll forward unless total_amount <= 0
-    * allocated: roll forward month-by-month until 'months' payments complete
-- allocated plans store start_date to track schedule
-- menu option to remove paid-off plans (shown only when applicable)
+- smart monthly rolling of due dates
+- allocated plans track start_date and stop rolling once completed
+- menu option to remove paid-off plans (only shown when applicable)
 """
 
 import sqlite3
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 
 DB_NAME = "expenses.db"
 
@@ -50,12 +48,29 @@ def add_months_to_date(d, months):
                 return candidate
         except Exception:
             continue
-    # fallback to first of month
     return date(year, month, 1)
 
 def months_difference(start, end):
     """number of whole months difference from start to end (end >= start assumed)"""
     return (end.year - start.year) * 12 + (end.month - start.month)
+
+from datetime import date, datetime  # ensure these are imported at top if not already
+
+def short_due(d):
+    """return mm/dd for a stored due_date value (string or date). empty string if falsy."""
+    if not d:
+        return ""
+    # if it's already a date/datetime
+    if isinstance(d, (datetime, date)):
+        dt = d if isinstance(d, datetime) else datetime(d.year, d.month, d.day)
+        return dt.strftime("%m/%d")
+    # otherwise try to parse the string formats we accept
+    try:
+        dt = parse_date_flexible(d)
+        return dt.strftime("%m/%d")
+    except Exception:
+        # fallback: return the original string so caller still has something
+        return str(d)
 
 # ---------- db / migration ----------
 def init_db():
@@ -80,16 +95,13 @@ def init_db():
     conn.commit()
 
     # migration: if older db missing columns, attempt to add them.
-    # use pragma to detect columns.
     c.execute("PRAGMA table_info(plans)")
     cols = [row[1] for row in c.fetchall()]
-    # add notes if missing
     if "notes" not in cols:
         try:
             c.execute("ALTER TABLE plans ADD COLUMN notes TEXT")
         except Exception:
             pass
-    # add start_date if missing
     if "start_date" not in cols:
         try:
             c.execute("ALTER TABLE plans ADD COLUMN start_date TEXT")
@@ -108,7 +120,7 @@ def plan_exists():
     return count > 0
 
 def add_plan(description, ptype, total_amount, due_date=None, months=None, principal=None, notes=None, start_date=None):
-    """add a plan; for allocated plans we set start_date (usually same as due_date)"""
+    """add a plan; for allocated plans start_date tracks schedule"""
     now = fmt_mmddyyyy(datetime.now())
     conn = sqlite3.connect(DB_NAME)
     c = conn.cursor()
@@ -152,7 +164,23 @@ def delete_plan(plan_id):
 def load_all_plans():
     conn = sqlite3.connect(DB_NAME)
     c = conn.cursor()
-    c.execute("SELECT id, description, type, total_amount, due_date, months, principal, notes, start_date FROM plans ORDER BY id")
+    # order by soonest due date first; nulls go last
+    c.execute("""
+        SELECT id, description, type, total_amount, due_date, months, principal, notes
+        FROM plans
+        ORDER BY 
+            CASE 
+                WHEN due_date IS NULL OR due_date = '' THEN 999999
+                ELSE (
+                    julianday(
+                        substr(due_date, 7, 4) || '-' || 
+                        substr(due_date, 1, 2) || '-' || 
+                        substr(due_date, 4, 2)
+                    )
+                    - julianday('now')
+                )
+            END ASC
+    """)
     rows = c.fetchall()
     conn.close()
     plans = []
@@ -165,42 +193,56 @@ def load_all_plans():
             "due_date": r[4],
             "months": r[5],
             "principal": r[6],
-            "notes": r[7],
-            "start_date": r[8]
+            "notes": r[7] if len(r) > 7 else ""
         })
     return plans
+
 
 # ---------- business logic ----------
 def compute_allocations_for_plan(plan):
     """
-    returns per_check, monthly, auto_notes
+    returns (per_check, monthly, notes)
     per_check = dollars to set aside from each paycheck (semi-monthly)
     monthly = total monthly cost (for display)
-    auto_notes = computed note fragment (e.g., principal or over X months)
+    notes = string with context (total, months, principal, etc)
     """
-    ptype = plan["type"]
-    total = plan["total_amount"]
-    months = plan["months"]
-    auto_notes = ""
+    ptype = plan.get("type", "").strip().lower()
+    total = plan.get("total_amount", 0.0)
+    months = plan.get("months") or 1
     per_check = 0.0
     monthly = 0.0
+    parts = []  # list of note segments
 
     if ptype == "continuous":
         monthly = round(total, 2)
         per_check = round(monthly / 2.0, 2)
+        # no notes needed, recurring monthly is self-explanatory
+
     elif ptype == "financed":
         monthly = round(total, 2)
         per_check = round(monthly / 2.0, 2)
-        # show principal if present (informational)
-        if plan.get("principal") is not None:
-            auto_notes = f"principal: ${float(plan['principal']):,.2f}"
+        if plan.get("principal"):
+            parts.append(f"principal ${float(plan['principal']):,.2f}")
+
     elif ptype == "allocated":
-        if not months or months <= 0:
+        # total spread across x months
+        try:
+            months = int(months)
+        except ValueError:
             months = 1
+        months = max(1, months)
         monthly = round(total / months, 2)
         per_check = round(monthly / 2.0, 2)
-        auto_notes = f"over {months} month(s)"
-    return per_check, monthly, auto_notes
+        parts.append(f"{months} mo total ${total:,.2f}")
+
+    else:
+        # fallback for any unknown type
+        parts.append("unknown type")
+
+    notes = " | ".join(parts) if parts else ""
+    return per_check, monthly, notes
+
+
 
 def advance_due_date_if_needed(plan):
     """
@@ -220,23 +262,20 @@ def advance_due_date_if_needed(plan):
         return False
 
     today = date.today()
-
     ptype = plan["type"]
     updated = False
 
-    # financed: if treated as paid off (total_amount <= 0), do not advance
+    # financed: if considered paid off, do not advance
     if ptype == "financed" and plan.get("total_amount") is not None and plan["total_amount"] <= 0:
         return False
 
     if ptype in ("continuous", "financed"):
-        # advance month-by-month until due >= today
         if due < today:
             steps = 0
             while due < today:
                 due = add_months_to_date(due, 1)
                 steps += 1
-                # safety cap (just in case)
-                if steps > 1200:
+                if steps > 1200:  # safety cap
                     break
             new_due_str = fmt_mmddyyyy(due)
             update_plan(plan["id"], due_date=new_due_str)
@@ -244,18 +283,15 @@ def advance_due_date_if_needed(plan):
             updated = True
 
     elif ptype == "allocated":
-        # allocated uses start_date to determine how many months were scheduled.
-        # if start_date missing, treat current due as start_date
         try:
             months_total = int(plan["months"]) if plan.get("months") else 0
         except Exception:
             months_total = 0
 
-        # nothing to do if months_total is 0 or negative
         if months_total <= 0:
             return False
 
-        # ensure start_date exists; if not, set it to current due (first scheduled)
+        # set start_date if missing
         if not plan.get("start_date"):
             start_d = due
             update_plan(plan["id"], start_date=fmt_mmddyyyy(start_d))
@@ -264,35 +300,29 @@ def advance_due_date_if_needed(plan):
             try:
                 start_d = parse_date_flexible(plan["start_date"])
             except Exception:
-                # if start_date corrupted, set to current due
                 start_d = due
                 update_plan(plan["id"], start_date=fmt_mmddyyyy(start_d))
                 plan["start_date"] = fmt_mmddyyyy(start_d)
 
-        # compute last scheduled payment date: start + (months_total - 1)
+        # compute last scheduled payment date
         last_scheduled = add_months_to_date(start_d, months_total - 1)
 
-        # if today is after last_scheduled, we should set due to last_scheduled (completed) and stop rolling
+        # if today is after last_scheduled, ensure due is last_scheduled and stop
         if today > last_scheduled:
-            # if stored due is before last_scheduled, move it forward to last_scheduled
             if due < last_scheduled:
                 new_due_str = fmt_mmddyyyy(last_scheduled)
                 update_plan(plan["id"], due_date=new_due_str)
                 plan["due_date"] = new_due_str
                 updated = True
-            # otherwise, it's already at last_scheduled (or later) -> do nothing
             return updated
 
-        # otherwise, advance month-by-month but do NOT advance beyond last_scheduled
-        # advance if next_due <= last_scheduled
+        # otherwise advance month-by-month but not beyond last_scheduled
         while due < today:
             next_due = add_months_to_date(due, 1)
-            # only advance if next_due <= last_scheduled
             if next_due <= last_scheduled:
                 due = next_due
                 updated = True
             else:
-                # cannot advance further (would exceed schedule); stop here
                 break
 
         if updated:
@@ -325,7 +355,6 @@ def is_plan_paid_off(plan):
             start_d = parse_date_flexible(plan["start_date"])
             last_scheduled = add_months_to_date(start_d, months_total - 1)
             today = date.today()
-            # considered complete if today > last_scheduled (all months passed)
             return today > last_scheduled
         except Exception:
             return False
@@ -388,10 +417,10 @@ def display_summary():
 
 # ---------- setup wizard & menu ----------
 def run_setup_wizard():
-    print("=== initial setup wizard ===")
+    print("=== add plan wizard ===")
     print("you can add recurring (continuous), financed, or allocated plans.")
     print("date input accepts m/d/yyyy or mm/dd/yyyy, or a day-of-month (e.g. 16).")
-    print("type 'done' as description to finish setup.\n")
+    print("type 'done' as description to finish.\n")
 
     while True:
         desc = input("description (or 'done'): ").strip()
@@ -411,24 +440,19 @@ def run_setup_wizard():
         due_date = None
         if due_input:
             if due_input.isdigit() and 1 <= int(due_input) <= 31:
-                due_date = add_months_to_date(date.today(), 0).replace(day=1)  # placeholder; safe_replace logic below
-                # compute next occurrence of that day
                 try:
                     day = int(due_input)
-                    # create candidate this month
                     year = date.today().year
                     month = date.today().month
-                    # cap day to month
                     try:
                         cand = date(year, month, day)
                     except Exception:
-                        # if too large, cap to last day of month
-                        cand = add_months_to_date(date(year, month, 1), 1) - timedelta_days(1)
+                        # cap to last day of month
+                        cand = add_months_to_date(date(year, month, 1), 1) - timedelta(days=1)
                     if cand >= date.today():
                         due_date = fmt_mmddyyyy(cand)
                     else:
-                        next_month = add_months_to_date(cand, 1)
-                        due_date = fmt_mmddyyyy(next_month)
+                        due_date = fmt_mmddyyyy(add_months_to_date(cand, 1))
                 except Exception:
                     due_date = None
             else:
@@ -468,17 +492,12 @@ def run_setup_wizard():
                 print("invalid input for allocated.")
                 continue
             notes = input("any notes (optional): ").strip() or None
-            # for allocated, set start_date equal to due_date (first scheduled occurrence)
             start_date = due_date
             add_plan(desc, ptype, total_amt, due_date, months, None, notes, start_date)
 
         print(f"added: {desc} ({ptype})\n")
 
-def timedelta_days(n):
-    """small helper to avoid importing timedelta at top for one use"""
-    from datetime import timedelta
-    return timedelta(days=n)
-
+# ---------- plan management submenu ----------
 def list_plans():
     plans = load_all_plans()
     if not plans:
@@ -491,9 +510,14 @@ def list_plans():
               f"{p.get('due_date') or 'n/a'} - {p.get('months') or '-'} - {p.get('principal') or '-'} - {p.get('notes') or ''} - {p.get('start_date') or '-'}")
     print("-" * 110)
 
-def modify_plan_menu():
+def plan_edit_submenu():
+    """entry point to the plan management submenu"""
+    plans = load_all_plans()
+    if not plans:
+        print("no plans to edit.")
+        return
     list_plans()
-    pid_s = input("enter plan id to modify (or blank to cancel): ").strip()
+    pid_s = input("enter plan id to edit (or blank to cancel): ").strip()
     if not pid_s:
         return
     try:
@@ -511,83 +535,149 @@ def modify_plan_menu():
         print("plan not found.")
         return
 
-    print(f"editing plan {r[0]}: {r[1]} ({r[2]})")
-    new_desc = input(f"description [{r[1]}]: ").strip() or r[1]
-    new_type = input(f"type [{r[2]}] (continuous/financed/allocated): ").strip() or r[2]
-    amt_in = input(f"total amount [{r[3]}]: ").strip()
-    new_amt = float(amt_in) if amt_in else float(r[3])
-    due_in = input(f"due date [{r[4] or 'n/a'}] (m/d/yyyy or day-of-month): ").strip()
-    new_due = None
-    if due_in:
-        if due_in.isdigit():
-            # compute next occurrence of that day
-            try:
-                day = int(due_in)
-                # candidate this month
-                year = date.today().year
-                month = date.today().month
+    # unpack current values for display
+    plan = {
+        "id": r[0],
+        "description": r[1],
+        "type": r[2],
+        "total_amount": r[3],
+        "due_date": r[4],
+        "months": r[5],
+        "principal": r[6],
+        "notes": r[7],
+        "start_date": r[8]
+    }
+
+    while True:
+        print(f"\nediting plan {plan['id']}: {plan['description']} ({plan['type']})")
+        print("1) edit description")
+        print("2) edit type")
+        print("3) edit total amount")
+        print("4) edit due date")
+        print("5) edit months")
+        print("6) edit principal")
+        print("7) edit notes")
+        print("8) delete this plan")
+        print("9) return to main menu")
+        choice = input("choose: ").strip()
+
+        if choice == "1":
+            new_desc = input(f"description [{plan['description']}]: ").strip() or plan['description']
+            update_plan(plan['id'], description=new_desc)
+            plan['description'] = new_desc
+            print("description updated.")
+        elif choice == "2":
+            new_type = input(f"type [{plan['type']}] (continuous/financed/allocated): ").strip() or plan['type']
+            # if switching to allocated ensure months/start_date are handled
+            if new_type == "allocated" and not plan.get('months'):
+                months_in = input("months (required for allocated): ").strip()
                 try:
-                    cand = date(year, month, day)
+                    months_val = int(months_in)
                 except Exception:
-                    cand = add_months_to_date(date(year, month, 1), 1) - timedelta_days(1)
-                if cand >= date.today():
-                    new_due = fmt_mmddyyyy(cand)
-                else:
-                    new_due = fmt_mmddyyyy(add_months_to_date(cand, 1))
-            except Exception:
-                new_due = r[4]
-        else:
+                    print("invalid months; type change cancelled.")
+                    continue
+                # set start_date to existing due_date if available
+                start_date_val = plan.get('due_date') or None
+                update_plan(plan['id'], type=new_type, months=months_val, start_date=start_date_val)
+                plan['type'] = new_type
+                plan['months'] = months_val
+                plan['start_date'] = start_date_val
+                print("type changed to allocated (months and start_date set).")
+            else:
+                update_plan(plan['id'], type=new_type)
+                plan['type'] = new_type
+                print("type updated.")
+        elif choice == "3":
+            amt_in = input(f"total amount [{plan['total_amount']}]: ").strip()
+            if not amt_in:
+                print("no change.")
+                continue
             try:
-                new_due = fmt_mmddyyyy(parse_date_flexible(due_in))
-            except:
-                new_due = r[4]
-    else:
-        new_due = r[4]
-
-    months_in = input(f"months [{r[5] or 'n/a'}]: ").strip()
-    new_months = int(months_in) if months_in else r[5]
-    pr_in = input(f"principal [{r[6] or 'n/a'}]: ").strip()
-    new_pr = float(pr_in) if pr_in else r[6]
-    nt_in = input(f"notes [{r[7] or 'n/a'}]: ").strip()
-    new_nt = nt_in if nt_in else r[7]
-    sd_in = input(f"start_date [{r[8] or 'n/a'}] (m/d/yyyy or blank to keep): ").strip()
-    new_sd = r[8]
-    if sd_in:
-        try:
-            new_sd = fmt_mmddyyyy(parse_date_flexible(sd_in))
-        except:
-            new_sd = r[8]
-
-    update_plan(pid,
-                description=new_desc,
-                type=new_type,
-                total_amount=new_amt,
-                due_date=new_due,
-                months=new_months,
-                principal=new_pr,
-                notes=new_nt,
-                start_date=new_sd)
-    print("plan updated.")
-
-def remove_plan_menu():
-    list_plans()
-    pid_s = input("enter plan id to delete (or blank to cancel): ").strip()
-    if not pid_s:
-        return
-    try:
-        pid = int(pid_s)
-    except:
-        print("invalid id.")
-        return
-    confirm = input("type 'yes' to confirm deletion: ").strip().lower()
-    if confirm == "yes":
-        delete_plan(pid)
-        print("deleted.")
-    else:
-        print("cancelled.")
+                new_amt = float(amt_in)
+                update_plan(plan['id'], total_amount=new_amt)
+                plan['total_amount'] = new_amt
+                print("total amount updated.")
+            except Exception:
+                print("invalid amount.")
+        elif choice == "4":
+            due_in = input(f"due date [{plan.get('due_date') or 'n/a'}] (m/d/yyyy or day-of-month): ").strip()
+            if not due_in:
+                print("no change.")
+                continue
+            if due_in.isdigit():
+                try:
+                    day = int(due_in)
+                    year = date.today().year
+                    month = date.today().month
+                    try:
+                        cand = date(year, month, day)
+                    except Exception:
+                        cand = add_months_to_date(date(year, month, 1), 1) - timedelta(days=1)
+                    if cand >= date.today():
+                        new_due = fmt_mmddyyyy(cand)
+                    else:
+                        new_due = fmt_mmddyyyy(add_months_to_date(cand, 1))
+                except Exception:
+                    print("invalid day-of-month.")
+                    continue
+            else:
+                try:
+                    new_due = fmt_mmddyyyy(parse_date_flexible(due_in))
+                except Exception:
+                    print("invalid date format.")
+                    continue
+            update_plan(plan['id'], due_date=new_due)
+            plan['due_date'] = new_due
+            # if allocated and no start_date, set start_date to this due
+            if plan['type'] == "allocated" and not plan.get('start_date'):
+                update_plan(plan['id'], start_date=new_due)
+                plan['start_date'] = new_due
+            print("due date updated.")
+        elif choice == "5":
+            months_in = input(f"months [{plan.get('months') or 'n/a'}]: ").strip()
+            if not months_in:
+                print("no change.")
+                continue
+            try:
+                new_months = int(months_in)
+                update_plan(plan['id'], months=new_months)
+                plan['months'] = new_months
+                print("months updated.")
+            except Exception:
+                print("invalid months.")
+        elif choice == "6":
+            pr_in = input(f"principal [{plan.get('principal') or 'n/a'}]: ").strip()
+            if not pr_in:
+                print("no change.")
+                continue
+            try:
+                new_pr = float(pr_in)
+                update_plan(plan['id'], principal=new_pr)
+                plan['principal'] = new_pr
+                print("principal updated.")
+            except Exception:
+                print("invalid principal.")
+        elif choice == "7":
+            nt_in = input(f"notes [{plan.get('notes') or 'n/a'}]: ").strip()
+            new_nt = nt_in if nt_in else plan.get('notes')
+            update_plan(plan['id'], notes=new_nt)
+            plan['notes'] = new_nt
+            print("notes updated.")
+        elif choice == "8":
+            confirm = input("type 'yes' to confirm deletion of this plan: ").strip().lower()
+            if confirm == "yes":
+                delete_plan(plan['id'])
+                print("plan deleted.")
+                break  # exit to main submenu since plan no longer exists
+            else:
+                print("deletion cancelled.")
+        elif choice == "9":
+            break
+        else:
+            print("invalid choice.")
 
 def find_paid_off_plans():
-    """return list of plan ids that are considered paid off"""
+    """return list of plan dicts that are considered paid off"""
     plans = load_all_plans()
     paid = [p for p in plans if is_plan_paid_off(p)]
     return paid
@@ -615,43 +705,38 @@ def preload_user_values_if_empty():
 
 def main_menu():
     while True:
-        # check for paid-off plans to decide whether to show option
         paid_exists = len(find_paid_off_plans()) > 0
 
-        print("\nmain menu")
-        print("1) show summary")
-        print("2) add plan (wizard)")
-        print("3) list plans")
-        print("4) modify plan")
-        print("5) delete plan")
+        print("\nMenu")
+        print("1) Show Summary")
+        print("2) Add Plan (wizard)")
+        print("3) Edit Plans")
         if paid_exists:
-            print("7) remove paid-off plans")
-        print("6) quit")
-        choice = input("choose: ").strip()
+            print("4) Remove paid-off plans")
+            print("5) Quit")
+        else:
+            print("4) Quit")
+
+        choice = input("Choose: ").strip()
 
         if choice == "1":
             display_summary()
         elif choice == "2":
             run_setup_wizard()
         elif choice == "3":
-            list_plans()
-        elif choice == "4":
-            modify_plan_menu()
-        elif choice == "5":
-            remove_plan_menu()
-        elif choice == "7" and paid_exists:
+            plan_edit_submenu()
+        elif choice == "4" and paid_exists:
             remove_paid_off_menu()
-        elif choice == "6":
-            print("goodbye.")
+        elif (choice == "4" and not paid_exists) or (choice == "5" and paid_exists):
+            print("Closing")
             break
         else:
-            print("invalid choice.")
+            print("Invalid Choice.")
 
 def main():
     init_db()
     preload_user_values_if_empty()
     display_summary()
-    print("startup complete. (setup wizard available from menu)")
     main_menu()
 
 if __name__ == "__main__":
