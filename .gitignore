@@ -2,3 +2,8 @@ expenses.db
 .venv/
 .vscode/
 seed_data.py
+# ignore python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
